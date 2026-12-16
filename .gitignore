@@ -1,0 +1,7 @@
+/target/
+/ShaderSwitcher.exe
+
+/legacy-csharp/
+*.tmp
+*.TMP
+*~*
