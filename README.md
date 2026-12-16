@@ -3,6 +3,10 @@
 Windows 独立程序，使用 Rust 编写。配置和文件备份保存在
 `%LOCALAPPDATA%\ShaderSwitcher`，按游戏目录分别保存。
 
+## 下载
+
+在 [GitHub Releases](https://github.com/SHOOTING-STAR-C/Gmod-ShaderSwitcher/releases/latest) 直接下载 ShaderSwitcher.exe。校验文件为 ShaderSwitcher.exe.sha256。
+
 ## 使用
 
 打开 `ShaderSwitcher.exe`。程序会从 Steam 库查找 GMod，也可以手动选游戏目录。
