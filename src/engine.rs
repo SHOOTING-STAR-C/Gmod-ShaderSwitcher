@@ -12,7 +12,12 @@ use std::{
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub type Files = BTreeMap<String, Option<String>>;
 pub const SHADER: &str = "bin/win64/game_shader_dx9.dll";
-const LIL_ID: &str = "gmod-liltoon";
+mod lil;
+mod source;
+#[cfg(test)]
+mod tests;
+pub use lil::{Core, LIL_ID};
+use lil::{SetupLock, transaction_key};
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 pub fn error(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
@@ -113,9 +118,9 @@ fn key_valid(key: &str) -> bool {
     .iter()
     .any(|p| key.starts_with(p))
 }
-fn validate(files: &Files) -> Result<()> {
+fn validate(files: &Files, journal: bool) -> Result<()> {
     for (key, value) in files {
-        if !key_valid(key)
+        if !(key_valid(key) || journal && transaction_key(key))
             || value.as_ref().is_some_and(|v| {
                 v.len() != 64
                     || !v
@@ -128,7 +133,7 @@ fn validate(files: &Files) -> Result<()> {
     }
     Ok(())
 }
-fn normalize(files: &mut Files) -> Result<()> {
+fn normalize(files: &mut Files, journal: bool) -> Result<()> {
     let mut result = Files::new();
     for (key, value) in std::mem::take(files) {
         let key = key.replace('\\', "/").to_lowercase();
@@ -138,7 +143,7 @@ fn normalize(files: &mut Files) -> Result<()> {
             }
         }
     }
-    validate(&result)?;
+    validate(&result, journal)?;
     *files = result;
     Ok(())
 }
@@ -148,6 +153,8 @@ pub struct VersionInfo {
     pub id: String,
     pub label: String,
     pub files: Files,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_dir: Option<PathBuf>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -156,7 +163,7 @@ pub struct Profile {
     pub name: String,
     pub versions: Vec<VersionInfo>,
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct State {
     pub baseline: Files,
@@ -165,8 +172,10 @@ pub struct State {
     pub before: Option<Files>,
     pub after: Option<Files>,
     pub active_version: Option<String>,
+    // Do not re-import a library-only deletion on every refresh.
+    pub omitted_core: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Receipt {
     version: String,
     files: Files,
@@ -200,15 +209,19 @@ pub struct Engine {
     pub root: PathBuf,
     dir: PathBuf,
     pub state: State,
+    pub core: Core,
 }
 impl Engine {
     pub fn open(root: PathBuf) -> Result<Self> {
+        Self::open_in(root, &app_dir()?)
+    }
+    fn open_in(root: PathBuf, base: &Path) -> Result<Self> {
         let root = std::path::absolute(root)?;
         if !game_root(&root) {
             return Err(error("请选择 GMod 游戏目录"));
         }
         safe(&root, SHADER)?;
-        let dir = app_dir()?.join(text_hash(
+        let dir = base.join(text_hash(
             &root
                 .to_string_lossy()
                 .trim_end_matches(['\\', '/'])
@@ -221,25 +234,33 @@ impl Engine {
         } else {
             State::default()
         };
-        normalize(&mut state.baseline)?;
+        normalize(&mut state.baseline, false)?;
         for p in &mut state.profiles {
             for v in &mut p.versions {
-                normalize(&mut v.files)?;
+                normalize(&mut v.files, false)?;
             }
         }
         for files in [&mut state.previous, &mut state.before, &mut state.after]
             .into_iter()
             .flatten()
         {
-            normalize(files)?;
+            normalize(files, true)?;
         }
-        let mut engine = Self { root, dir, state };
+        let mut engine = Self {
+            root,
+            dir,
+            state,
+            core: Core::Absent,
+        };
+        let _lock = SetupLock::acquire()?;
         if engine.pending() {
             engine
                 .recover()
                 .map_err(|e| error(format!("上次切换未完成，自动恢复失败：{e}")))?;
         }
-        let _ = engine.discover_lil();
+        engine.core = engine
+            .discover_lil()
+            .unwrap_or_else(|err| Core::Conflict(err.to_string()));
         Ok(engine)
     }
     fn save(&self) -> Result<()> {
@@ -250,6 +271,162 @@ impl Engine {
     }
     fn blob(&self, h: &str) -> PathBuf {
         self.dir.join("blobs").join(h)
+    }
+    // Only offer files belonging to the current deployment, never matching
+    // filenames in arbitrary old versions or in the original import folder.
+    pub fn deployed_files(&self, profile_id: &str, version_id: Option<&str>) -> Result<Files> {
+        if self.pending() || matches!(self.core, Core::Conflict(_)) {
+            return Err(error("游戏里的文件需要先检查。本次只能移除库记录。"));
+        }
+        let profile = self
+            .state
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| error("找不到这个着色器。"))?;
+        let selected = |id: &str| {
+            version_id.is_none_or(|key| key == id) && profile.versions.iter().any(|v| v.id == id)
+        };
+        let installed = self.checked_core()?;
+        if let (Some((receipt, parked)), Core::Installed { id, .. }) = (installed, &self.core) {
+            if profile_id == LIL_ID && selected(id) {
+                let mut files = Files::new();
+                for (k, h) in receipt.files {
+                    let path = if parked {
+                        format!("{}{k}", lil::PARK)
+                    } else {
+                        k
+                    };
+                    files.insert(path, h);
+                }
+                let digest = hash(&safe(&self.root, lil::RECEIPT)?)?
+                    .ok_or_else(|| error("安装记录已变化，请刷新。"))?;
+                files.insert(lil::RECEIPT.into(), Some(digest));
+                return Ok(files);
+            }
+            if !parked {
+                return Ok(Files::new());
+            }
+        }
+        let Some(active) = self.current()?.filter(|id| selected(id)) else {
+            return Ok(Files::new());
+        };
+        let version = profile.versions.iter().find(|v| v.id == active).unwrap();
+        // Older "save current" snapshots also included resources tracked by
+        // other shaders. Never remove those shared support files.
+        let shared = |key: &str, value: &Option<String>| {
+            self.state
+                .profiles
+                .iter()
+                .filter(|p| p.id != profile_id)
+                .flat_map(|p| &p.versions)
+                .any(|v| v.files.get(key) == Some(value))
+        };
+        Ok(version
+            .files
+            .iter()
+            .filter(|(key, h)| h.is_some() && (key.as_str() == SHADER || !shared(key, h)))
+            .map(|(k, h)| (k.clone(), h.clone()))
+            .collect())
+    }
+
+    pub fn remove_versions(
+        &mut self,
+        profile_id: &str,
+        version_id: Option<&str>,
+        deployed: Option<&Files>,
+    ) -> Result<usize> {
+        use std::collections::BTreeSet;
+        let _lock = SetupLock::acquire()?;
+        if self.pending() || self.state.after.is_some() {
+            return Err(error("上次切换还没完成。请先刷新，恢复完成后再删除。"));
+        }
+        let mut next = self.state.clone();
+        let profile = next
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| error("找不到这个着色器，请刷新后再试。"))?;
+        let mut unused = BTreeSet::new();
+        let old_len = profile.versions.len();
+        profile.versions.retain(|v| {
+            if version_id.is_some_and(|key| key != v.id) {
+                return true;
+            }
+            if profile_id == LIL_ID && matches!(&self.core,Core::Installed{id,..} if *id==v.id) {
+                next.omitted_core = Some(lil::fingerprint(&v.files));
+            }
+            if next.active_version.as_ref() == Some(&v.id) {
+                next.active_version = None;
+            }
+            unused.extend(v.files.values().flatten().cloned());
+            false
+        });
+        let count = old_len - profile.versions.len();
+        if count == 0 {
+            return Err(error("没有可删除的已保存版本。"));
+        }
+        if profile.versions.is_empty() {
+            next.profiles.retain(|p| p.id != profile_id);
+        }
+        if let Some(expected) = deployed {
+            game_stopped()?;
+            if expected.is_empty() || self.deployed_files(profile_id, version_id)? != *expected {
+                return Err(error(
+                    "游戏中的版本或文件已经变化，没有删除。请刷新后重新确认。",
+                ));
+            }
+            let before = self.snapshot(expected.keys().cloned())?;
+            if before != *expected {
+                return Err(error("文件已变化，已取消删除。"));
+            }
+            for (key, h) in expected {
+                if next.baseline.get(key) == Some(h) {
+                    next.baseline.insert(key.clone(), None);
+                }
+            }
+            let removed_core = expected.contains_key(lil::RECEIPT);
+            if removed_core {
+                next.omitted_core = None;
+            }
+            let after = before.keys().map(|k| (k.clone(), None)).collect();
+            self.commit_files(before, after, next)?;
+            if removed_core {
+                self.core = Core::Absent;
+            }
+        } else {
+            atomic_write(
+                &self.dir.join("state.json"),
+                &serde_json::to_vec_pretty(&next)?,
+            )?;
+            self.state = next;
+            if let (Some(key), Core::Installed { id, .. }) =
+                (&self.state.omitted_core, &mut self.core)
+            {
+                *id = key.clone();
+            }
+        }
+        // Snapshots share blobs across profiles, baseline and recovery history.
+        for files in std::iter::once(&self.state.baseline)
+            .chain(self.state.previous.iter())
+            .chain(
+                self.state
+                    .profiles
+                    .iter()
+                    .flat_map(|p| p.versions.iter().map(|v| &v.files)),
+            )
+        {
+            for h in files.values().flatten() {
+                unused.remove(h);
+            }
+        }
+        // Commit first. A locked cache entry is harmless and can stay on disk.
+        for h in unused {
+            if let Ok(path) = safe(&self.dir, &format!("blobs/{h}")) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        Ok(count)
     }
     fn store(&self, source: &Path, h: &str) -> Result<()> {
         let dest = self.blob(h);
@@ -278,7 +455,7 @@ impl Engine {
         let mut files = Files::new();
         let keys: std::collections::BTreeSet<_> = keys.into_iter().collect();
         for key in keys {
-            if !key_valid(&key) {
+            if !key_valid(&key) && !transaction_key(&key) {
                 return Err(error(format!("不支持的路径：{key}")));
             }
             let path = safe(&self.root, &key)?;
@@ -292,6 +469,13 @@ impl Engine {
     }
     fn effective(&self, files: &Files) -> Files {
         let mut result = self.state.baseline.clone();
+        // Earlier releases used the first lilToon installation as the baseline.
+        // Never restore those resources behind the installer's back.
+        for (key, value) in &mut result {
+            if lil::core_key(key) {
+                *value = None;
+            }
+        }
         result.extend(files.clone());
         result
     }
@@ -307,6 +491,12 @@ impl Engine {
         self.state.before.is_some()
     }
     pub fn current(&self) -> Result<Option<String>> {
+        if let Core::Installed {
+            id, parked: false, ..
+        } = &self.core
+        {
+            return Ok(Some(id.clone()));
+        }
         let dll = hash(&safe(&self.root, SHADER)?)?;
         if dll.is_none() {
             return Ok(None);
@@ -325,68 +515,6 @@ impl Engine {
             }
         }
         Ok(if found.len() == 1 { found.pop() } else { None })
-    }
-    fn discover_lil(&mut self) -> Result<()> {
-        let path = safe(&self.root, "artifacts/Gmod-lilToon/installed.json")?;
-        if !path.is_file() {
-            return Ok(());
-        }
-        let receipt: Receipt = serde_json::from_slice(&fs::read(path)?)?;
-        let files: Files = receipt
-            .files
-            .into_iter()
-            .map(|(k, v)| (k.to_lowercase(), v))
-            .collect();
-        validate(&files)?;
-        if receipt.version.is_empty()
-            || files.get(SHADER).and_then(|v| v.as_ref()).is_none()
-            || !self.matches(&files)?
-        {
-            return Ok(());
-        }
-        for (k, h) in &files {
-            if let Some(h) = h {
-                self.store(&safe(&self.root, k)?, h)?;
-            }
-        }
-        let index = self
-            .state
-            .profiles
-            .iter()
-            .position(|p| p.id == LIL_ID || p.name.eq_ignore_ascii_case("Gmod-lilToon"));
-        let idx = match index {
-            Some(i) => i,
-            None => {
-                self.state.profiles.push(Profile {
-                    id: LIL_ID.into(),
-                    name: "Gmod-lilToon".into(),
-                    versions: vec![],
-                });
-                self.state.profiles.len() - 1
-            }
-        };
-        let profile = &mut self.state.profiles[idx];
-        profile.id = LIL_ID.into();
-        let version_id = if let Some(v) = profile.versions.iter().find(|v| v.files == files) {
-            v.id.clone()
-        } else {
-            let mut label = receipt.version;
-            if profile.versions.iter().any(|v| v.label == label) {
-                label.push_str(&format!(" ({})", &files[SHADER].as_ref().unwrap()[..8]));
-            }
-            let id = id();
-            profile.versions.push(VersionInfo {
-                id: id.clone(),
-                label,
-                files: files.clone(),
-            });
-            id
-        };
-        for (k, h) in files {
-            self.state.baseline.entry(k).or_insert(h);
-        }
-        self.state.active_version = Some(version_id);
-        self.save()
     }
     pub fn resource_keys(&self, paths: Vec<PathBuf>) -> Result<Vec<String>> {
         let mut keys = Vec::new();
@@ -545,6 +673,7 @@ impl Engine {
             id: id(),
             label,
             files,
+            package_dir: package.map(std::path::absolute).transpose()?,
         };
         if let Some(i) = index {
             self.state.profiles[i].versions.push(version);
@@ -563,7 +692,7 @@ impl Engine {
         expected: &Option<String>,
         desired: &Option<String>,
     ) -> Result<()> {
-        if !key_valid(key) {
+        if !key_valid(key) && !transaction_key(key) {
             return Err(error("资源路径无效"));
         }
         let dest = safe(&self.root, key)?;
@@ -607,7 +736,10 @@ impl Engine {
             .after
             .clone()
             .ok_or_else(|| error("恢复记录不完整"))?;
-        if before.len() != after.len() || !before.contains_key(SHADER) {
+        if before.keys().ne(after.keys())
+            || !(before.contains_key(SHADER)
+                || before.contains_key(&format!("{}{SHADER}", lil::PARK)))
+        {
             return Err(error("恢复记录不完整"));
         }
         let mut live = Files::new();
@@ -638,7 +770,7 @@ impl Engine {
         if self.pending() {
             return Err(error("请先修复上次没有完成的切换"));
         }
-        validate(&files)?;
+        validate(&files, false)?;
         if files.get(SHADER).and_then(|h| h.as_ref()).is_none() {
             return Err(error("目标缺少着色器 DLL"));
         }
@@ -649,8 +781,9 @@ impl Engine {
             .collect();
         let additions = self.snapshot(new_keys)?;
         self.state.baseline.extend(additions);
-        let before = self.snapshot(self.state.baseline.keys().cloned())?;
-        let after = self.effective(&files);
+        let mut after = self.effective(&files);
+        self.plan_core(&files, &mut after)?;
+        let before = self.snapshot(after.keys().cloned())?;
         for (k, h) in &after {
             if let Some(h) = h {
                 if hash(&self.blob(h))?.as_ref() != Some(h) {
@@ -658,10 +791,20 @@ impl Engine {
                 }
             }
         }
-        self.state.previous = Some(before.clone());
+        let mut next = self.state.clone();
+        next.active_version = version;
+        self.commit_files(before, after, next)
+    }
+    // Keep the old library on disk until every write has been verified.
+    fn commit_files(&mut self, before: Files, after: Files, mut next: State) -> Result<()> {
+        next.previous = Some(before.clone());
         self.state.before = Some(before.clone());
         self.state.after = Some(after.clone());
-        self.save()?;
+        if let Err(e) = self.save() {
+            self.state.before = None;
+            self.state.after = None;
+            return Err(e);
+        }
         let result = (|| -> Result<()> {
             game_stopped()?;
             for key in ordered_keys(&after) {
@@ -670,24 +813,39 @@ impl Engine {
             if !self.matches(&after)? {
                 return Err(error("切换后校验失败"));
             }
-            self.state.active_version = version;
-            self.state.before = None;
-            self.state.after = None;
-            self.save()
+            atomic_write(
+                &self.dir.join("state.json"),
+                &serde_json::to_vec_pretty(&next)?,
+            )?;
+            self.state = next;
+            Ok(())
         })();
         if let Err(e) = result {
             // Keep the journal in memory if saving the final state failed.
             self.state.before = Some(before);
             self.state.after = Some(after);
             return match self.rollback() {
-                Ok(()) => Err(error(format!("切换失败，已恢复原文件：{e}"))),
-                Err(r) => Err(error(format!("切换失败，请重新打开切换器恢复：{e}；{r}"))),
+                Ok(()) => Err(error(format!("操作失败，已恢复原文件：{e}"))),
+                Err(r) => Err(error(format!("操作失败，请重新打开切换器恢复：{e}；{r}"))),
             };
         }
         Ok(())
     }
     pub fn switch(&mut self, version: &VersionInfo) -> Result<()> {
-        self.apply(version.files.clone(), Some(version.id.clone()))
+        let _lock = SetupLock::acquire()?;
+        if !version.has_core()
+            && (version.files.get(lil::VERSION).is_some_and(Option::is_some)
+                || self
+                    .state
+                    .profiles
+                    .iter()
+                    .any(|p| p.id == LIL_ID && p.versions.iter().any(|v| v.id == version.id)))
+        {
+            return Err(error("该版本缺少完整核心，请通过管理包重新安装。"));
+        }
+        self.apply(version.files.clone(), Some(version.id.clone()))?;
+        self.core = self.discover_lil()?;
+        Ok(())
     }
 }
 fn ordered_keys(files: &Files) -> Vec<String> {
@@ -695,7 +853,7 @@ fn ordered_keys(files: &Files) -> Vec<String> {
         .keys()
         .filter(|k| k.as_str() != SHADER)
         .cloned()
-        .chain([SHADER.to_owned()])
+        .chain(files.get_key_value(SHADER).map(|(k, _)| k.clone()))
         .collect()
 }
 pub fn game_stopped() -> Result<()> {

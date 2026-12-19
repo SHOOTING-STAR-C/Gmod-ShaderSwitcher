@@ -2337,7 +2337,7 @@ dependencies = [
 
 [[package]]
 name = "shader-switcher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "fs2",
@@ -2347,6 +2347,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
+ "windows-sys 0.61.2",
  "winreg",
 ]
 

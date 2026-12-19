@@ -80,6 +80,27 @@ pub fn save_root(root: &Path) -> Result<()> {
     fs::write(dir.join("game.txt"), root.to_string_lossy().as_bytes())?;
     Ok(())
 }
+
+pub fn open_folder(path: &Path) -> Result<()> {
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(crate::engine::error(format!(
+            "目录不存在，请刷新后再试。\n{}",
+            path.display()
+        )));
+    }
+    let explorer = PathBuf::from(
+        std::env::var_os("SystemRoot")
+            .ok_or_else(|| crate::engine::error("找不到 Windows 目录"))?,
+    )
+    .join("explorer.exe");
+    std::process::Command::new(explorer)
+        .arg(path)
+        .spawn()
+        .map_err(|e| {
+            crate::engine::error(format!("无法打开这个文件夹。\n{}\n{e}", path.display()))
+        })?;
+    Ok(())
+}
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,

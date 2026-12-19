@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod discovery;
 mod engine;
+mod manager;
 mod ui;
 
 use eframe::egui;
@@ -32,7 +33,7 @@ fn fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(defs);
-    ctx.set_visuals(egui::Visuals::light());
+    ui::style(ctx);
 }
 fn run() -> engine::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -73,8 +74,8 @@ fn run() -> engine::Result<()> {
     let ui_go = go.clone();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([740.0, 500.0])
-            .with_min_inner_size([540.0, 360.0]),
+            .with_inner_size([940.0, 678.0])
+            .with_min_inner_size([740.0, 520.0]),
         ..Default::default()
     };
     eframe::run_native(
