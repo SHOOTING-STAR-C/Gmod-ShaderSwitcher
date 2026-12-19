@@ -58,6 +58,13 @@ pub enum Core {
     Conflict(String),
 }
 
+pub(super) struct CoreLayout {
+    pub receipt: Receipt,
+    pub parked: bool,
+    // Only paths whose contents were verified against the receipt.
+    pub deployed: Files,
+}
+
 pub(super) fn core_key(key: &str) -> bool {
     key == SHADER
         || key.starts_with("garrysmod/addons/lilsource_core/")
@@ -84,6 +91,11 @@ impl VersionInfo {
 }
 
 impl Engine {
+    pub fn core_displaced(&self) -> bool {
+        matches!(self.core, Core::Installed { parked: true, .. })
+            && !self.root.join(PARK).join(SHADER).is_file()
+    }
+
     pub fn save_installed_core(&mut self) -> Result<()> {
         let _lock = SetupLock::acquire()?;
         if self.pending() || self.checked_core()?.is_none() {
@@ -93,7 +105,7 @@ impl Engine {
         self.core = self.discover_lil()?;
         Ok(())
     }
-    fn read_core(&self) -> Result<Option<(Receipt, bool)>> {
+    fn read_core(&self) -> Result<Option<CoreLayout>> {
         let path = safe(&self.root, RECEIPT)?;
         if !path.try_exists()? {
             if safe(&self.root, &format!("{PARK}{SHADER}"))?.try_exists()? {
@@ -114,26 +126,50 @@ impl Engine {
         {
             return Err(error("安装记录需要迁移，请用管理包重新安装。"));
         }
-        let parked = safe(&self.root, &format!("{PARK}{SHADER}"))?.try_exists()?;
+        let mut deployed = Files::new();
         for (key, digest) in &receipt.files {
-            let live = safe(&self.root, key)?;
-            let stored = safe(&self.root, &format!("{PARK}{key}"))?;
-            let (source, other) = if parked {
-                (&stored, &live)
-            } else {
-                (&live, &stored)
-            };
-            if hash(source)? != *digest || (!(parked && key == SHADER) && other.try_exists()?) {
+            let stored = format!("{PARK}{key}");
+            for path in [key, &stored] {
+                let actual = hash(&safe(&self.root, path)?)?;
+                if actual == *digest {
+                    deployed.insert(path.clone(), digest.clone());
+                } else if actual.is_some() && path != SHADER {
+                    return Err(error(format!(
+                        "配套文件与安装记录不符，请先检查文件。\n{path}"
+                    )));
+                }
+            }
+            if !deployed.contains_key(key) && !deployed.contains_key(&stored) {
+                // A third-party installer may have replaced only the shared DLL.
+                // Never import the replacement as lilToon or mark it for removal.
+                if key == SHADER
+                    && self.state.profiles.iter().any(|p| {
+                        p.id == LIL_ID && p.versions.iter().any(|v| v.files == receipt.files)
+                    })
+                    && hash(&self.blob(digest.as_ref().unwrap()))? == *digest
+                {
+                    continue;
+                }
                 return Err(error(format!(
-                    "文件缺失、重复或有改动，请先检查安装。\n{key}"
+                    "缺少原版文件，请用管理包修复并启用。\n{key}"
                 )));
             }
         }
-        Ok(Some((receipt, parked)))
+        let parked = !deployed.contains_key(SHADER);
+        Ok(Some(CoreLayout {
+            receipt,
+            parked,
+            deployed,
+        }))
     }
 
     pub(super) fn discover_lil(&mut self) -> Result<Core> {
-        let Some((receipt, parked)) = self.read_core()? else {
+        let Some(CoreLayout {
+            receipt,
+            parked,
+            deployed,
+        }) = self.read_core()?
+        else {
             if self.state.omitted_core.take().is_some() {
                 self.save()?;
             }
@@ -151,12 +187,13 @@ impl Engine {
         }
         self.state.omitted_core = None;
         for (key, digest) in &files {
-            let source = if parked {
-                format!("{PARK}{key}")
-            } else {
-                key.clone()
-            };
-            self.store(&safe(&self.root, &source)?, digest.as_ref().unwrap())?;
+            let stored = format!("{PARK}{key}");
+            if let Some(source) = [key, &stored]
+                .into_iter()
+                .find(|k| deployed.contains_key(*k))
+            {
+                self.store(&safe(&self.root, source)?, digest.as_ref().unwrap())?;
+            }
             self.state.baseline.entry(key.clone()).or_insert(None);
         }
         let index = self
@@ -205,9 +242,12 @@ impl Engine {
         })
     }
 
-    pub(super) fn checked_core(&self) -> Result<Option<(Receipt, bool)>> {
+    pub(super) fn checked_core(&self) -> Result<Option<CoreLayout>> {
         let existing = self.read_core()?;
-        if let Some((receipt, parked)) = &existing {
+        if let Some(CoreLayout {
+            receipt, parked, ..
+        }) = &existing
+        {
             let key = fingerprint(&receipt.files);
             if self.state.omitted_core.as_ref() == Some(&key)
                 && matches!(&self.core,Core::Installed{parked:p,version,..} if p==parked && version==&receipt.version)
@@ -240,6 +280,12 @@ impl Engine {
     // Include the receipt and parked files in the DLL's recovery journal.
     pub(super) fn plan_core(&self, files: &Files, after: &mut Files) -> Result<()> {
         let existing = self.checked_core()?;
+        if let Some(layout) = &existing {
+            // Reconcile live and parked copies in the same rollback journal.
+            for path in layout.deployed.keys() {
+                after.entry(path.clone()).or_insert(None);
+            }
+        }
         let target: Files = files
             .iter()
             .filter(|(k, h)| core_key(k) && h.is_some())
@@ -252,11 +298,6 @@ impl Engine {
             if version.is_empty() {
                 return Err(error("核心版本文件为空"));
             }
-            if let Some((receipt, true)) = existing {
-                for key in receipt.files.keys() {
-                    after.insert(format!("{PARK}{key}"), None);
-                }
-            }
             let data = serde_json::to_string_pretty(&Receipt {
                 version,
                 files: target,
@@ -268,8 +309,8 @@ impl Engine {
             return Err(error(
                 "该版本含有不完整的 lilToon 核心，请重新导入完整版本。",
             ));
-        } else if let Some((receipt, false)) = existing {
-            for (key, digest) in receipt.files {
+        } else if let Some(layout) = existing {
+            for (key, digest) in layout.receipt.files {
                 after.insert(format!("{PARK}{key}"), digest);
             }
         }

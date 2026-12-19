@@ -288,23 +288,22 @@ impl Engine {
             version_id.is_none_or(|key| key == id) && profile.versions.iter().any(|v| v.id == id)
         };
         let installed = self.checked_core()?;
-        if let (Some((receipt, parked)), Core::Installed { id, .. }) = (installed, &self.core) {
+        if let (Some(layout), Core::Installed { id, .. }) = (installed, &self.core) {
             if profile_id == LIL_ID && selected(id) {
-                let mut files = Files::new();
-                for (k, h) in receipt.files {
-                    let path = if parked {
-                        format!("{}{k}", lil::PARK)
-                    } else {
-                        k
-                    };
-                    files.insert(path, h);
+                let mut files = layout.deployed;
+                if !files.contains_key(SHADER)
+                    && !files.contains_key(&format!("{}{SHADER}", lil::PARK))
+                {
+                    return Err(error(
+                        "主 DLL 已被替换，请用「卸载核心」移除剩下的 lilToon 文件。",
+                    ));
                 }
                 let digest = hash(&safe(&self.root, lil::RECEIPT)?)?
                     .ok_or_else(|| error("安装记录已变化，请刷新。"))?;
                 files.insert(lil::RECEIPT.into(), Some(digest));
                 return Ok(files);
             }
-            if !parked {
+            if !layout.parked {
                 return Ok(Files::new());
             }
         }
@@ -490,6 +489,9 @@ impl Engine {
     pub fn pending(&self) -> bool {
         self.state.before.is_some()
     }
+    pub fn live_shader_hash(&self) -> Result<Option<String>> {
+        hash(&safe(&self.root, SHADER)?)
+    }
     pub fn current(&self) -> Result<Option<String>> {
         if let Core::Installed {
             id, parked: false, ..
@@ -497,14 +499,21 @@ impl Engine {
         {
             return Ok(Some(id.clone()));
         }
-        let dll = hash(&safe(&self.root, SHADER)?)?;
+        let dll = self.live_shader_hash()?;
         if dll.is_none() {
             return Ok(None);
         }
         let mut found = Vec::new();
         for p in &self.state.profiles {
             for v in &p.versions {
-                if v.files.get(SHADER) == Some(&dll) && self.matches(&self.effective(&v.files))? {
+                if v.files.get(SHADER) != Some(&dll) {
+                    continue;
+                }
+                let mut expected = self.effective(&v.files);
+                if matches!(self.core, Core::Installed { parked: true, .. }) && p.id != LIL_ID {
+                    expected.retain(|key, _| key == SHADER || !lil::core_key(key));
+                }
+                if self.matches(&expected)? {
                     found.push(v.id.clone());
                 }
             }
@@ -659,7 +668,11 @@ impl Engine {
                 )
                 .chain(extras)
                 .chain([SHADER.to_owned()]);
-            self.snapshot(keys)?
+            let mut files = self.snapshot(keys)?;
+            if matches!(self.core, Core::Installed { parked: true, .. }) {
+                files.retain(|key, _| key == SHADER || !lil::core_key(key));
+            }
+            files
         };
         if files.get(SHADER).and_then(|v| v.as_ref()).is_none() {
             return Err(error("文件夹中缺少着色器 DLL"));

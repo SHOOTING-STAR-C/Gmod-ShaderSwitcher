@@ -121,6 +121,8 @@ pub struct Switcher {
     games: Vec<PathBuf>,
     selected: Option<String>,
     current: Option<String>,
+    live_dll: Option<String>,
+    focused: bool,
     launching: bool,
     manage: bool,
     go: Arc<AtomicBool>,
@@ -149,6 +151,8 @@ impl Switcher {
             games,
             selected: None,
             current: None,
+            live_dll: None,
+            focused: false,
             launching,
             manage: !launching,
             go,
@@ -190,6 +194,7 @@ impl Switcher {
     }
     fn refresh(&mut self) {
         if let Some(e) = &self.engine {
+            self.live_dll = e.live_shader_hash().ok().flatten();
             match e.current() {
                 Ok(id) => {
                     self.current = id.clone();
@@ -802,7 +807,12 @@ impl Switcher {
                     .max_height(ctx.content_rect().height() * 0.55)
                     .show(ui, |ui| {
                         if let Some((log, _)) = &req.overwrite {
-                            ui.colored_label(WARN, req.action.overwrite_warning());
+                            let warning = if log.contains("原 DLL 会自动备份") {
+                                "当前 DLL 来自其他着色器或已被修改。确认后会先备份它，再启用 lilToon。其他列出的改动请自行备份。"
+                            } else {
+                                req.action.overwrite_warning()
+                            };
+                            ui.colored_label(WARN, warning);
                             for file in crate::manager::affected_files(log) {
                                 ui.add(egui::Label::new(file).wrap().selectable(true));
                             }
@@ -1151,23 +1161,23 @@ impl Switcher {
                 && !matches!(core, Core::Installed { parked: false, .. });
             let action = match core {
                 Core::Installed { parked: false, .. } => Action::Disable,
-                Core::Installed { parked: true, .. } if other_active => Action::Update,
                 Core::Installed { parked: true, .. } => Action::Enable,
                 _ => Action::Install,
             };
             let occupied = matches!(core, Core::Installed { parked: true, .. }) && other_active;
             let label = if action == Action::Install && self.package.is_none() {
                 "选择管理包安装"
+            } else if matches!(core, Core::Conflict(_)) {
+                "修复并启用"
+            } else if occupied {
+                "切换并启用"
             } else {
                 action.label()
             };
             if ui.add(primary(label)).clicked() {
                 self.request(action);
             }
-            if matches!(core, Core::Installed { .. })
-                && action != Action::Update
-                && ui.button("检查更新").clicked()
-            {
+            if matches!(core, Core::Installed { .. }) && ui.button("检查更新").clicked() {
                 self.request(Action::Update);
             }
             if ui.button("检查文件").clicked() {
@@ -1175,8 +1185,7 @@ impl Switcher {
             }
             if !matches!(core, Core::Absent) {
                 ui.menu_button("更多", |ui| {
-                    if !occupied && action != Action::Install && ui.button("安装本地包").clicked()
-                    {
+                    if action != Action::Install && ui.button("安装本地包").clicked() {
                         ui.close();
                         self.request(Action::Install);
                     }
@@ -1219,6 +1228,7 @@ impl Switcher {
         let active = versions
             .iter()
             .find(|v| Some(&v.id) == self.current.as_ref());
+        let displaced = lil && engine.core_displaced();
         let (status, subtitle, color) = if let Some(v) = active {
             (
                 "正在使用",
@@ -1240,7 +1250,15 @@ impl Switcher {
                     version,
                     parked: true,
                     ..
-                } => ("已停用", format!("{version}    已暂存"), ACCENT),
+                } => (
+                    "已停用",
+                    if displaced {
+                        format!("{version}    主 DLL 已更换，可从版本库恢复")
+                    } else {
+                        format!("{version}    已暂存")
+                    },
+                    ACCENT,
+                ),
                 Core::Conflict(_) => ("需要检查", "安装记录与文件不一致".into(), WARN),
                 _ => ("未安装", "安装公共核心，启用模型着色".into(), ACCENT),
             }
@@ -1522,6 +1540,24 @@ impl eframe::App for Switcher {
         self.update_status();
         self.poll_manager(ctx);
         self.poll_package();
+        // A standalone installer can replace the shared DLL while this window
+        // is open. Re-read the receipt before displaying the next action.
+        let focused = ctx.input(|i| i.focused);
+        if focused
+            && !self.focused
+            && self.job.is_none()
+            && self.request.is_none()
+            && self.delete.is_none()
+            && self.dialog.is_none()
+            && let Some(engine) = &self.engine
+            && !engine.pending()
+            && let Ok(hash) = engine.live_shader_hash()
+            && hash != self.live_dll
+        {
+            self.open(engine.root.clone());
+            self.notice = "检测到游戏中的着色器已更换，已刷新安装状态。".into();
+        }
+        self.focused = focused;
         self.header(ctx);
         self.footer(ctx);
         self.sidebar(ctx);

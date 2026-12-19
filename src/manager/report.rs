@@ -48,6 +48,10 @@ impl Report {
                     "请重新选择游戏目录并刷新，确认当前版本后再启动游戏。".into(),
                 )
             }
+            Some(Core::Conflict(_)) if log.contains("主 DLL 已被替换或移除") => {
+                warning = true;
+                ("lilToon 当前未生效".into(), "主 DLL 已更换或缺失。点击「修复并启用」恢复 lilToon。替换其他着色器的 DLL 前会先询问并备份。".into())
+            }
             Some(Core::Conflict(_)) => {
                 warning = true;
                 ("安装文件需要检查".into(),"有文件缺失、被修改，或与安装记录不符。请先备份想保留的改动，再用可信的管理包重新安装。".into())
@@ -98,7 +102,11 @@ impl Report {
                 {
                     body.push_str(&format!("已核对 {n} 个核心文件。\n"));
                 }
-                if *parked {
+                if log.contains("主 DLL 已被替换或移除") && action == Action::Status {
+                    body.push_str(
+                        "主 DLL 已更换或缺失。点已保存版本旁的「切换并启用」可恢复 lilToon。",
+                    );
+                } else if *parked {
                     if log.contains("其他着色器正在使用") {
                         body.push_str("当前使用的是其他着色器。想用 lilToon，请点击对应版本旁的「切换并启用」。");
                     } else {
@@ -114,6 +122,12 @@ impl Report {
                 (title, body)
             }
         };
+        if let Some(path) = log
+            .lines()
+            .find_map(|line| line.strip_prefix("原 DLL 已备份到"))
+        {
+            body.push_str(&format!("\n原 DLL 已备份到\n{}", path.trim()));
+        }
         if log.contains("以下文件已修改") && action == Action::Status {
             warning = true;
             body.push_str("\n部分文件有改动，请在原始日志中核对路径。");

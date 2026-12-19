@@ -299,6 +299,31 @@ fn real_manager_round_trip() -> Result<()> {
     engine.switch(&core)?;
     assert!(run(Action::Status)?.contains("已启用"));
     assert!(!root.join("garrysmod/shaders/fxc/other.vcs").exists());
+    // A stand-alone installer takes over only the shared DLL. A refresh must
+    // keep its identity separate from the still present lilToon resources.
+    put(&root, SHADER, b"other");
+    put(&root, "garrysmod/shaders/fxc/other.vcs", b"program");
+    let mut engine = open()?;
+    assert!(engine.core_displaced());
+    assert_eq!(engine.current()?.as_ref(), Some(&second.id));
+    assert!(engine.deployed_files(LIL_ID, Some(&core.id)).is_err());
+    engine.switch(&core)?;
+    assert!(run(Action::Status)?.contains("已启用"));
+    assert_eq!(hash(&root.join(SHADER))?, core.files[SHADER]);
+    run(Action::Disable)?;
+    for key in core.files.keys().filter(|k| k.as_str() != SHADER) {
+        fs::copy(root.join(lil::PARK).join(key), root.join(key))?;
+    }
+    let mut engine = open()?;
+    assert!(matches!(engine.core, Core::Installed { parked: true, .. }));
+    let plan = engine.deployed_files(LIL_ID, None)?;
+    assert_eq!(plan.len(), 2 * core.files.len());
+    assert!(!plan.contains_key(SHADER));
+    engine.switch(&core)?;
+    assert!(run(Action::Status)?.contains("已启用"));
+    for key in core.files.keys() {
+        assert!(!root.join(lil::PARK).join(key).exists());
+    }
     run(Action::Disable)?;
     let mut engine = open()?;
     assert!(engine.current()?.is_none());
