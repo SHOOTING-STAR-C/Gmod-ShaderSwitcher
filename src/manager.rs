@@ -116,7 +116,7 @@ impl Package {
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",
-            "RemoteSigned",
+            "Bypass",
             "-File",
         ])
         .arg(&self.script)

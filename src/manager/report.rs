@@ -50,11 +50,11 @@ impl Report {
             }
             Some(Core::Conflict(_)) if log.contains("主 DLL 已被替换或移除") => {
                 warning = true;
-                ("lilToon 当前未生效".into(), "主 DLL 已更换或缺失。点击「修复并启用」恢复 lilToon。替换其他着色器的 DLL 前会先询问并备份。".into())
+                ("lilToon 当前未生效".into(), "主 DLL 已更换或缺失。点击「修复并启用」恢复 lilToon，冲突文件会被覆盖。".into())
             }
             Some(Core::Conflict(_)) => {
                 warning = true;
-                ("安装文件需要检查".into(),"有文件缺失、被修改，或与安装记录不符。请先备份想保留的改动，再用可信的管理包重新安装。".into())
+                ("安装文件需要检查".into(),"有文件缺失、被修改，或与安装记录不符。可用可信的管理包修复并启用，冲突文件会被覆盖。".into())
             }
             Some(Core::Absent) if action == Action::Uninstall => (
                 "已从游戏中移除 lilToon".into(),
@@ -77,7 +77,7 @@ impl Report {
                 warning = true;
                 (
                     "未找到有效的安装记录".into(),
-                    "请核对游戏目录。如果以前手动装过 lilToon，请先备份，再使用管理包重新安装。"
+                    "请核对游戏目录。如果以前手动装过 lilToon，可使用管理包重新安装。"
                         .into(),
                 )
             }
